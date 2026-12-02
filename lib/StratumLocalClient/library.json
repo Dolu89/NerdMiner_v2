@@ -1,0 +1,9 @@
+{
+  "name": "StratumLocalClient",
+  "version": "0.1.0",
+  "description": "Portable Stratum Local (binary Cap'n Proto mining protocol) client: wire codec, coinbase/header assembly, address decoding. No heap, no exceptions.",
+  "keywords": "bitcoin, mining, stratum, stratum-local",
+  "license": "MIT",
+  "frameworks": "*",
+  "platforms": "*"
+}

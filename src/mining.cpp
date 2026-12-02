@@ -7,6 +7,7 @@
 //#include "ShaTests/nerdSHA256.h"
 #include "ShaTests/nerdSHA256plus.h"
 #include "stratum.h"
+#include "stratum_local.h"
 #include "mining.h"
 #include "utils.h"
 #include "monitor.h"
@@ -70,6 +71,15 @@ monitor_data mMonitor;
 static bool volatile isMinerSuscribed = false;
 unsigned long mLastTXtoPool = millis();
 
+// Stratum Local (binary protocol) is selected with a stratum-local://host pool URL.
+static bool useStratumLocal = false;
+#define SL_NOMINAL_HASHRATE 50000ULL  // declared H/s, only seeds the server's vardiff
+
+// Host to resolve: the pool URL without any stratum-local:// scheme.
+static String poolHost(void) {
+  return useStratumLocal ? sl_pool_host(Settings.PoolAddress) : Settings.PoolAddress;
+}
+
 int saveIntervals[7] = {5 * 60, 15 * 60, 30 * 60, 1 * 3600, 3 * 3600, 6 * 3600, 12 * 3600};
 int saveIntervalsSize = sizeof(saveIntervals)/sizeof(saveIntervals[0]);
 int currentIntervalIndex = 0;
@@ -86,14 +96,14 @@ bool checkPoolConnection(void) {
   
   //Resolve first time pool DNS and save IP
   if(serverIP == IPAddress(1,1,1,1)) {
-    WiFi.hostByName(Settings.PoolAddress.c_str(), serverIP);
+    WiFi.hostByName(poolHost().c_str(), serverIP);
     Serial.printf("Resolved DNS and save ip (first time) got: %s\n", serverIP.toString());
   }
 
   //Try connecting pool IP
   if (!client.connect(serverIP, Settings.PoolPort)) {
     Serial.println("Imposible to connect to : " + Settings.PoolAddress);
-    WiFi.hostByName(Settings.PoolAddress.c_str(), serverIP);
+    WiFi.hostByName(poolHost().c_str(), serverIP);
     Serial.printf("Resolved DNS got: %s\n", serverIP.toString());
     return false;
   }
@@ -116,7 +126,9 @@ bool checkPoolInactivity(unsigned int keepAliveTime, unsigned long inactivityTim
     // send something to pool to hold socket oppened
     if (time_now < mLastTXtoPool) //32bit wrap
       mLastTXtoPool = time_now;
-    if ( time_now > mLastTXtoPool + keepAliveTime)
+    // Stratum Local has no keepalive message (TCP keepalive covers idle links);
+    // a JSON line on its binary socket would be a protocol error.
+    if (!useStratumLocal && time_now > mLastTXtoPool + keepAliveTime)
     {
       mLastTXtoPool = time_now;
       Serial.println("  Sending  : KeepAlive suggest_difficulty");
@@ -216,12 +228,31 @@ static uint32_t RandomGet()
 
 #endif
 
+// Share verdict from a Stratum Local server: same bookkeeping as the
+// Stratum V1 path, but "block found" comes from the server itself.
+static void onStratumLocalShare(const SlShareResult& r) {
+  if (r.status != 0) return;  // stale or rejected (already logged)
+  if (r.difficulty > best_diff)
+    best_diff = r.difficulty;
+  if (r.is32bit)
+    shares++;
+  if (r.block_found)
+  {
+    Serial.println("CONGRATULATIONS! Valid block found");
+    valids++;
+  }
+}
+
 void runStratumWorker(void *name) {
 
 // TEST: https://bitcoin.stackexchange.com/questions/22929/full-example-data-for-scrypt-stratum-client
 
   Serial.println("");
   Serial.printf("\n[WORKER] Started. Running %s on core %d\n", (char *)name, xPortGetCoreID());
+
+  useStratumLocal = sl_is_pool_url(Settings.PoolAddress);
+  if (useStratumLocal)
+    Serial.printf("[SL] Stratum Local mode: %s port %d\n", poolHost().c_str(), Settings.PoolPort);
 
   #ifdef DEBUG_MEMORY
   Serial.printf("### [Total Heap / Free heap / Min free heap]: %d / %d / %d \n", ESP.getHeapSize(), ESP.getFreeHeap(), ESP.getMinFreeHeap());
@@ -268,6 +299,22 @@ void runStratumWorker(void *name) {
       MiningJobStop(job_pool, s_submition_map);
       vTaskDelay(((1 + rand() % 60) * 1000) / portTICK_PERIOD_MS);
       continue;
+    }
+
+    if(!isMinerSuscribed && useStratumLocal)
+    {
+      // Stratum Local: one RegisterRequest, then SetTarget + MiningJob arrive.
+      if(!sl_handshake(client, Settings.BtcWallet, SL_NOMINAL_HASHRATE)) {
+        client.stop();
+        MiningJobStop(job_pool, s_submition_map);
+        vTaskDelay(5000 / portTICK_PERIOD_MS);
+        continue;
+      }
+      currentPoolDifficulty = DEFAULT_DIFFICULTY;  // until the server's SetTarget
+      isMinerSuscribed=true;
+      uint32_t time_now = millis();
+      mLastTXtoPool = time_now;
+      last_job_time = time_now;
     }
 
     if(!isMinerSuscribed)
@@ -327,8 +374,118 @@ void runStratumWorker(void *name) {
     uint8_t sha_buffer_swap[128];
     #endif
 
+    // Starts hashing a new job. Shared by Stratum V1 (mining.notify) and
+    // Stratum Local (MiningJob): the caller has already written the 80-byte
+    // header and the network target into mMiner.
+    auto startNewJob = [&]() {
+      {
+        std::lock_guard<std::mutex> lock(s_job_mutex);
+        s_job_request_list_sw.clear();
+        #ifdef HARDWARE_SHA265
+        s_job_request_list_hw.clear();
+        #endif
+      }
+      //Increse templates readed
+      templates++;
+      job_pool++;
+      s_working_current_job_id = job_pool & 0xFF; //Terminate current job in thread
+
+      last_job_time = millis();
+      mLastTXtoPool = last_job_time;
+
+      uint32_t mh = hashes/1000000;
+      Mhashes += mh;
+      hashes -= mh*1000000;
+
+      memset(mMiner.bytearray_blockheader+80, 0, 128-80);
+      mMiner.bytearray_blockheader[80] = 0x80;
+      mMiner.bytearray_blockheader[126] = 0x02;
+      mMiner.bytearray_blockheader[127] = 0x80;
+
+      nerd_mids(diget_mid, mMiner.bytearray_blockheader);
+      nerd_sha256_bake(diget_mid, mMiner.bytearray_blockheader+64, bake);
+
+      #ifdef HARDWARE_SHA265
+      #if defined(CONFIG_IDF_TARGET_ESP32S2) || defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32C3)
+        esp_sha_acquire_hardware();
+        sha_hal_hash_block(SHA2_256,  mMiner.bytearray_blockheader, 64/4, true);
+        sha_hal_read_digest(SHA2_256, hw_midstate);
+        esp_sha_release_hardware();
+      #endif
+      #endif
+
+      #if defined(CONFIG_IDF_TARGET_ESP32)
+      for (int i = 0; i < 32; ++i)
+        ((uint32_t*)sha_buffer_swap)[i] = __builtin_bswap32(((const uint32_t*)(mMiner.bytearray_blockheader))[i]);
+      #endif
+
+      #ifdef RANDOM_NONCE
+      nonce_pool = RandomGet() & RANDOM_NONCE_MASK;
+      #else
+        #ifdef I2C_SLAVE
+        if (!i2c_slave_vector.empty())
+          nonce_pool = 0x10000000;
+        else
+        #endif
+          nonce_pool = 0xDA54E700;  //nonce 0x00000000 is not possible, start from some random nonce
+      #endif
+      
+
+      {
+        std::lock_guard<std::mutex> lock(s_job_mutex);
+        for (int i = 0; i < 4; ++ i)
+        {
+          #if 1
+          JobPush( s_job_request_list_sw, job_pool, nonce_pool, NONCE_PER_JOB_SW, currentPoolDifficulty, mMiner.bytearray_blockheader, diget_mid, bake);
+          #ifdef RANDOM_NONCE
+          nonce_pool = RandomGet() & RANDOM_NONCE_MASK;
+          #else
+          nonce_pool += NONCE_PER_JOB_SW;
+          #endif
+          #endif
+          #ifdef HARDWARE_SHA265
+            #if defined(CONFIG_IDF_TARGET_ESP32)
+              JobPush( s_job_request_list_hw, job_pool, nonce_pool, NONCE_PER_JOB_HW, currentPoolDifficulty, sha_buffer_swap, hw_midstate, bake);
+            #else
+              JobPush( s_job_request_list_hw, job_pool, nonce_pool, NONCE_PER_JOB_HW, currentPoolDifficulty, mMiner.bytearray_blockheader, hw_midstate, bake);
+            #endif
+          #ifdef RANDOM_NONCE
+          nonce_pool = RandomGet() & RANDOM_NONCE_MASK;
+          #else
+          nonce_pool += NONCE_PER_JOB_HW;
+          #endif
+          #endif
+        }
+      }
+      #ifdef I2C_SLAVE
+      //Nonce for nonce_pool starts from 0x10000000
+      //For i2c slave we give nonces from 0x20000000, that is 0x10000000 nonces per slave
+      i2c_feed_slaves(i2c_slave_vector, job_pool & 0xFF, 0x20, currentPoolDifficulty, mMiner.bytearray_blockheader);
+      #endif
+    };
+
+    //Read pending messages from a Stratum Local server (binary frames)
+    if (useStratumLocal)
+    {
+      int events = sl_poll(client, &currentPoolDifficulty, onStratumLocalShare);
+      if (events & SL_EVENT_ERROR)
+      {
+        client.stop();
+        isMinerSuscribed=false;
+        MiningJobStop(job_pool, s_submition_map);
+        continue;
+      }
+      if (events & SL_EVENT_STOP)
+        MiningJobStop(job_pool, s_submition_map);
+      if (events & SL_EVENT_NEW_JOB)
+      {
+        sl_fill_miner_data(&mMiner);
+        startNewJob();
+      }
+    }
+
     //Read pending messages from pool
-    while(client.connected() && client.available())
+    while(!useStratumLocal && client.connected() && client.available())
     {
       String line = client.readStringUntil('\n');
       //Serial.println("  Received message from pool");      
@@ -337,93 +494,9 @@ void runStratumWorker(void *name) {
       {
           case MINING_NOTIFY:         if(parse_mining_notify(line, mJob))
                                       {
-                                          {
-                                            std::lock_guard<std::mutex> lock(s_job_mutex);
-                                            s_job_request_list_sw.clear();
-                                            #ifdef HARDWARE_SHA265
-                                            s_job_request_list_hw.clear();
-                                            #endif
-                                          }
-                                          //Increse templates readed
-                                          templates++;
-                                          job_pool++;
-                                          s_working_current_job_id = job_pool & 0xFF; //Terminate current job in thread
-
-                                          last_job_time = millis();
-                                          mLastTXtoPool = last_job_time;
-
-                                          uint32_t mh = hashes/1000000;
-                                          Mhashes += mh;
-                                          hashes -= mh*1000000;
-
                                           //Prepare data for new jobs
                                           mMiner=calculateMiningData(mWorker, mJob);
-
-                                          memset(mMiner.bytearray_blockheader+80, 0, 128-80);
-                                          mMiner.bytearray_blockheader[80] = 0x80;
-                                          mMiner.bytearray_blockheader[126] = 0x02;
-                                          mMiner.bytearray_blockheader[127] = 0x80;
-
-                                          nerd_mids(diget_mid, mMiner.bytearray_blockheader);
-                                          nerd_sha256_bake(diget_mid, mMiner.bytearray_blockheader+64, bake);
-
-                                          #ifdef HARDWARE_SHA265
-                                          #if defined(CONFIG_IDF_TARGET_ESP32S2) || defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32C3)
-                                            esp_sha_acquire_hardware();
-                                            sha_hal_hash_block(SHA2_256,  mMiner.bytearray_blockheader, 64/4, true);
-                                            sha_hal_read_digest(SHA2_256, hw_midstate);
-                                            esp_sha_release_hardware();
-                                          #endif
-                                          #endif
-
-                                          #if defined(CONFIG_IDF_TARGET_ESP32)
-                                          for (int i = 0; i < 32; ++i)
-                                            ((uint32_t*)sha_buffer_swap)[i] = __builtin_bswap32(((const uint32_t*)(mMiner.bytearray_blockheader))[i]);
-                                          #endif
-
-                                          #ifdef RANDOM_NONCE
-                                          nonce_pool = RandomGet() & RANDOM_NONCE_MASK;
-                                          #else
-                                            #ifdef I2C_SLAVE
-                                            if (!i2c_slave_vector.empty())
-                                              nonce_pool = 0x10000000;
-                                            else
-                                            #endif
-                                              nonce_pool = 0xDA54E700;  //nonce 0x00000000 is not possible, start from some random nonce
-                                          #endif
-                                          
-
-                                          {
-                                            std::lock_guard<std::mutex> lock(s_job_mutex);
-                                            for (int i = 0; i < 4; ++ i)
-                                            {
-                                              #if 1
-                                              JobPush( s_job_request_list_sw, job_pool, nonce_pool, NONCE_PER_JOB_SW, currentPoolDifficulty, mMiner.bytearray_blockheader, diget_mid, bake);
-                                              #ifdef RANDOM_NONCE
-                                              nonce_pool = RandomGet() & RANDOM_NONCE_MASK;
-                                              #else
-                                              nonce_pool += NONCE_PER_JOB_SW;
-                                              #endif
-                                              #endif
-                                              #ifdef HARDWARE_SHA265
-                                                #if defined(CONFIG_IDF_TARGET_ESP32)
-                                                  JobPush( s_job_request_list_hw, job_pool, nonce_pool, NONCE_PER_JOB_HW, currentPoolDifficulty, sha_buffer_swap, hw_midstate, bake);
-                                                #else
-                                                  JobPush( s_job_request_list_hw, job_pool, nonce_pool, NONCE_PER_JOB_HW, currentPoolDifficulty, mMiner.bytearray_blockheader, hw_midstate, bake);
-                                                #endif
-                                              #ifdef RANDOM_NONCE
-                                              nonce_pool = RandomGet() & RANDOM_NONCE_MASK;
-                                              #else
-                                              nonce_pool += NONCE_PER_JOB_HW;
-                                              #endif
-                                              #endif
-                                            }
-                                          }
-                                          #ifdef I2C_SLAVE
-                                          //Nonce for nonce_pool starts from 0x10000000
-                                          //For i2c slave we give nonces from 0x20000000, that is 0x10000000 nonces per slave
-                                          i2c_feed_slaves(i2c_slave_vector, job_pool & 0xFF, 0x20, currentPoolDifficulty, mMiner.bytearray_blockheader);
-                                          #endif
+                                          startNewJob();
                                       } else
                                       {
                                         Serial.println("Parsing error, need restart");
@@ -554,6 +627,16 @@ void runStratumWorker(void *name) {
       {
         if (!client.connected())
           break;
+        if (useStratumLocal)
+        {
+          // Exact 256-bit check: the double comparison above can round up.
+          if (sl_hash_meets_target(res->hash) && sl_submit(client, res->nonce, res->hash, res->difficulty))
+          {
+            Serial.print("   - SL share diff: "); Serial.println(res->difficulty,12);
+            mLastTXtoPool = millis();
+          }
+          continue;
+        }
         unsigned long sumbit_id = 0;
         tx_mining_submit(client, mWorker, mJob, res->nonce, sumbit_id);
         Serial.print("   - Current diff share: "); Serial.println(res->difficulty,12);

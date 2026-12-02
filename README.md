@@ -161,6 +161,25 @@ Other standard pools not compatible with low difficulty share:
 | btc.zsolo.bid            | 6057 | https://zsolo.bid/en/btc-solo-mining-pool |
 | eu.stratum.slushpool.com | 3333 | https://braiins.com/pool                  |
 
+#### Stratum Local (experimental)
+
+This fork can also speak [Stratum Local](https://github.com/mutatrum/stratum-local), a binary (Cap'n Proto) mining protocol that connects miners straight to your own Bitcoin Core node through `sl-server`. Instead of trusting a pool to build the coinbase, the miner adds its own payout output to the coinbase it hashes, so the reward address is committed by the proof of work.
+
+To use it, prefix the pool URL with the scheme:
+
+| Field          | Value                                                      |
+| -------------- | ---------------------------------------------------------- |
+| Pool URL       | `stratum-local://192.168.1.10` (host running `sl-server`)  |
+| Pool port      | `3332`                                                     |
+| BTC address    | your address, optionally `.workername` (`tb1...` on signet/testnet) |
+
+Notes:
+- Plain host names keep using Stratum V1, nothing changes for existing setups.
+- The coinbase is tagged `/NerdMiner/`. If the server keeps the whole reward for itself (server-managed payouts), the miner logs it on the serial console.
+- Plaintext only (`stratum-local://`): use it on a trusted LAN. TLS (`stratum-local+tls://`) is not implemented in this fork yet.
+- Protocol code: `lib/StratumLocalClient` (portable, tested against the spec test vectors); glue: `src/stratum_local.cpp`.
+- A docker compose lab (private signet where a NerdMiner can actually find blocks, simulated CPU miners, block explorer) lives in [Dolu89/sl-signet-lab](https://github.com/Dolu89/sl-signet-lab).
+
 ### Buttons
 
 #### One button devices:
