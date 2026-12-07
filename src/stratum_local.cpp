@@ -322,8 +322,8 @@ SlHandshake sl_handshake(WiFiClient& client, const char* btc_wallet, uint64_t no
         Serial.printf("[SL] registered with %s, network %s (magic 0x%08x)\n", text, chain,
                       (unsigned)rr.network_magic);
         if (!network_matches(rr.network_magic, net)) {
-            Serial.printf("[SL] the server mines %s but %s is a %s address: not mining\n", chain, address,
-                          net == slc::ADDR_MAINNET ? "mainnet" : "test-network");
+            Serial.printf("[SL] %s is a %s address but the server's network is %s: not mining\n", address,
+                          net == slc::ADDR_MAINNET ? "mainnet" : "test-network", chain);
             return SL_HS_WRONG_NETWORK;
         }
         s_en1_len = uint8_t(rr.session_extranonce.len);
