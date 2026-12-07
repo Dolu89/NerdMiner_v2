@@ -174,10 +174,13 @@ To use it, prefix the pool URL with the scheme:
 | BTC address    | your address, optionally `.workername` (`tb1...` on signet/testnet) |
 
 Notes:
+- Implements spec v0.2.0, which changed the wire format: it needs `sl-server` v0.2.0 or newer. With an older server the serial console reports an invalid message header or a connection closed without an answer.
 - Plain host names keep using Stratum V1, nothing changes for existing setups.
 - The coinbase is tagged `/NerdMiner/`. If the server keeps the whole reward for itself (server-managed payouts), the miner logs it on the serial console.
+- The miner refuses a server running another network than its address: a `bc1...` address only mines mainnet, a `tb1...` address only test networks.
+- If the server answers `unauthorized`, the miner stops retrying until it restarts (saving the settings again restarts it). Other refusals and protocol errors are retried after 5 s, doubling up to 5 minutes.
 - Plaintext only (`stratum-local://`): use it on a trusted LAN. TLS (`stratum-local+tls://`) is not implemented in this fork yet.
-- Protocol code: `lib/StratumLocalClient` (portable, tested against the spec test vectors); glue: `src/stratum_local.cpp`.
+- Protocol code: `lib/StratumLocalClient` (portable, tested against the spec test vectors: `g++ -std=c++11 tests/test_slc.cpp src/*.cpp && ./a.out` from that folder); glue: `src/stratum_local.cpp`.
 - A docker compose lab (private signet where a NerdMiner can actually find blocks, simulated CPU miners, block explorer) lives in [Dolu89/sl-signet-lab](https://github.com/Dolu89/sl-signet-lab).
 
 ### Buttons

@@ -74,6 +74,8 @@ unsigned long mLastTXtoPool = millis();
 // Stratum Local (binary protocol) is selected with a stratum-local://host pool URL.
 static bool useStratumLocal = false;
 #define SL_NOMINAL_HASHRATE 50000ULL  // declared H/s, only seeds the server's vardiff
+#define SL_RETRY_MIN_S 5     // delay after a failed registration or a protocol error,
+#define SL_RETRY_MAX_S 300   // doubled on every failure, back to the minimum once a job arrives
 
 // Host to resolve: the pool URL without any stratum-local:// scheme.
 static String poolHost(void) {
@@ -126,8 +128,8 @@ bool checkPoolInactivity(unsigned int keepAliveTime, unsigned long inactivityTim
     // send something to pool to hold socket oppened
     if (time_now < mLastTXtoPool) //32bit wrap
       mLastTXtoPool = time_now;
-    // Stratum Local has no keepalive message (TCP keepalive covers idle links);
-    // a JSON line on its binary socket would be a protocol error.
+    // Stratum Local has no keepalive message (sl_handshake() enables TCP
+    // keepalive instead); a JSON line on its binary socket would be a protocol error.
     if (!useStratumLocal && time_now > mLastTXtoPool + keepAliveTime)
     {
       mLastTXtoPool = time_now;
@@ -282,6 +284,16 @@ void runStratumWorker(void *name) {
   uint32_t job_pool = 0xFFFFFFFF;
   uint32_t last_job_time = millis();
 
+  // Stratum Local: back off after failures (spec section 2.1) and stop for
+  // good once the server answers "unauthorized" (no retry with the same settings).
+  uint32_t slRetryDelay_s = SL_RETRY_MIN_S;
+  bool slUnauthorized = false;
+  auto slBackOff = [&]() {
+    Serial.printf("[SL] next attempt in %u s\n", (unsigned)slRetryDelay_s);
+    vTaskDelay(slRetryDelay_s * 1000 / portTICK_PERIOD_MS);
+    slRetryDelay_s = slRetryDelay_s * 2 > SL_RETRY_MAX_S ? SL_RETRY_MAX_S : slRetryDelay_s * 2;
+  };
+
   while(true) {
       
     if(WiFi.status() != WL_CONNECTED){
@@ -292,6 +304,14 @@ void runStratumWorker(void *name) {
       vTaskDelay(5000 / portTICK_PERIOD_MS);
       continue;
     } 
+
+    if(slUnauthorized){
+      // Saving new settings in the configuration portal restarts the miner.
+      Serial.println("[SL] not authorized by the Stratum Local server: not retrying. "
+                     "Fix the server's access rules or the worker name, then restart the miner.");
+      vTaskDelay(60000 / portTICK_PERIOD_MS);
+      continue;
+    }
 
     if(!checkPoolConnection()){
       //If server is not reachable add random delay for connection retries
@@ -304,10 +324,14 @@ void runStratumWorker(void *name) {
     if(!isMinerSuscribed && useStratumLocal)
     {
       // Stratum Local: one RegisterRequest, then SetTarget + MiningJob arrive.
-      if(!sl_handshake(client, Settings.BtcWallet, SL_NOMINAL_HASHRATE)) {
+      SlHandshake hs = sl_handshake(client, Settings.BtcWallet, SL_NOMINAL_HASHRATE);
+      if(hs != SL_HS_OK) {
         client.stop();
         MiningJobStop(job_pool, s_submition_map);
-        vTaskDelay(5000 / portTICK_PERIOD_MS);
+        if (hs == SL_HS_UNAUTHORIZED)
+          slUnauthorized = true;
+        else
+          slBackOff();
         continue;
       }
       currentPoolDifficulty = DEFAULT_DIFFICULTY;  // until the server's SetTarget
@@ -473,12 +497,14 @@ void runStratumWorker(void *name) {
         client.stop();
         isMinerSuscribed=false;
         MiningJobStop(job_pool, s_submition_map);
+        slBackOff();
         continue;
       }
       if (events & SL_EVENT_STOP)
         MiningJobStop(job_pool, s_submition_map);
       if (events & SL_EVENT_NEW_JOB)
       {
+        slRetryDelay_s = SL_RETRY_MIN_S;  // healthy session
         sl_fill_miner_data(&mMiner);
         startNewJob();
       }
