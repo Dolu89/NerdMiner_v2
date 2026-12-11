@@ -44,6 +44,8 @@ bool read_compact_size(const uint8_t* p, size_t avail, uint64_t* v, size_t* used
     if (avail < 1 + n) return false;
     uint64_t x = 0;
     for (size_t i = 0; i < n; ++i) x |= uint64_t(p[1 + i]) << (8 * i);
+    // Reject non-minimal CompactSize encodings (Bitcoin consensus / BIP 4.3).
+    if ((n == 2 && x < 253) || (n == 4 && x <= 0xFFFF) || (n == 8 && x <= 0xFFFFFFFFull)) return false;
     *v = x;
     *used = 1 + n;
     return true;
@@ -147,6 +149,7 @@ PrepareResult prepare_work(const MiningJob& job, const uint8_t* en1, size_t en1_
                            Work* w) {
     memset(w, 0, sizeof(*w));
     if (en1_len < 1 || en1_len > 8) return PREPARE_BAD_JOB;
+    if (job.nbits == 0) return PREPARE_BAD_JOB;
     if (job.prev_hash.len != 32 || job.merkle_path.len % 32 != 0) return PREPARE_BAD_JOB;
     if (job.merkle_path.len / 32 > SLC_MAX_MERKLE) return PREPARE_TOO_BIG;
 
@@ -186,11 +189,14 @@ PrepareResult prepare_work(const MiningJob& job, const uint8_t* en1, size_t en1_
         w->miner_vout_count = 1;
         w->payout_sats = job.unallocated_sats;
     }
+    if (uint32_t(job.template_vout_count) + w->miner_vout_count == 0) return PREPARE_BAD_JOB;
 
     const size_t fixed = size_t(job.script_sig_head.len) + job.template_graffiti.len + job.script_sig_tail.len;
     if (job.script_sig_len > 0) {
         // Closed mode (legacy SV1 upstream): exact scriptSig length, no graffiti.
-        if (job.script_sig_len <= fixed + en1_len) return PREPARE_SCRIPTSIG;
+        // en2 == 0 is valid (minerExtranonce == sessionExtranonce).
+        if (job.script_sig_len < 2 || job.script_sig_len > 100) return PREPARE_SCRIPTSIG;
+        if (job.script_sig_len < fixed + en1_len) return PREPARE_SCRIPTSIG;
         size_t en2 = job.script_sig_len - fixed - en1_len;
         if (en2 > 8) return PREPARE_SCRIPTSIG;
         w->en2_len = uint8_t(en2);

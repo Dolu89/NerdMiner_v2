@@ -311,6 +311,45 @@ static void test_work_vectors() {
     CHECK(slc::prepare_work(job, en1.data(), en1.size(), cfg, &w) == slc::PREPARE_WEIGHT);
     job.coinbase_weight_budget = (8 + 34) * 4;
     CHECK(slc::prepare_work(job, en1.data(), en1.size(), cfg, &w) == slc::PREPARE_WEIGHT);
+
+    // Closed mode with en2 == 0 (minerExtranonce == sessionExtranonce) is valid.
+    job = m.mining_job;
+    job.script_sig_len = uint8_t(job.script_sig_head.len + en1.size());
+    CHECK(slc::prepare_work(job, en1.data(), en1.size(), cfg, &w) == slc::PREPARE_OK);
+    CHECK(w.en2_len == 0 && w.graffiti_len == 0);
+    slc::work_header(w, 0, header);
+    CHECK(slc::work_encode_share(w, 0, 0x12345678, 0x55, 1, out, sizeof(out)) > 0);
+
+    // Closed mode consensus scriptSig bounds (2..100 bytes).
+    job = m.mining_job;
+    job.script_sig_len = 101;
+    CHECK(slc::prepare_work(job, en1.data(), en1.size(), cfg, &w) == slc::PREPARE_SCRIPTSIG);
+
+    // Zero nbits is rejected.
+    job = m.mining_job;
+    job.nbits = 0;
+    CHECK(slc::prepare_work(job, en1.data(), en1.size(), cfg, &w) == slc::PREPARE_BAD_JOB);
+
+    // Zero-output coinbase (no template vouts and no miner payout) is rejected.
+    job = m.mining_job;
+    job.template_vout_count = 0;
+    job.template_vouts.data = nullptr;
+    job.template_vouts.len = 0;
+    job.total_sats = 0;
+    job.unallocated_sats = 0;
+    CHECK(slc::prepare_work(job, en1.data(), en1.size(), none, &w) == slc::PREPARE_BAD_JOB);
+
+    // Non-minimal CompactSize in templateVouts (0xfd 0x02 0x00 for 2) is rejected.
+    const uint8_t non_minimal_vout[] = {
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // value = 0
+        0xfd, 0x02, 0x00,                                // non-minimal CompactSize(2)
+        0x6a, 0x00                                       // OP_RETURN OP_0
+    };
+    job = m.mining_job;
+    job.template_vout_count = 1;
+    job.template_vouts.data = non_minimal_vout;
+    job.template_vouts.len = sizeof(non_minimal_vout);
+    CHECK(slc::prepare_work(job, en1.data(), en1.size(), cfg, &w) == slc::PREPARE_BAD_JOB);
 }
 
 // BIP B.1: a MiningJob whose merklePath does not have ceil(log2(txCount))
