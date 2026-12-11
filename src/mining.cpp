@@ -285,9 +285,9 @@ void runStratumWorker(void *name) {
   uint32_t last_job_time = millis();
 
   // Stratum Local: back off after failures (spec section 2.1) and stop for
-  // good once the server answers "unauthorized" (no retry with the same settings).
+  // good on permanent config mismatches (unauthorized or wrong network).
   uint32_t slRetryDelay_s = SL_RETRY_MIN_S;
-  bool slUnauthorized = false;
+  SlHandshake slFatalHandshake = SL_HS_OK;
   auto slBackOff = [&]() {
     Serial.printf("[SL] next attempt in %u s\n", (unsigned)slRetryDelay_s);
     vTaskDelay(slRetryDelay_s * 1000 / portTICK_PERIOD_MS);
@@ -305,10 +305,14 @@ void runStratumWorker(void *name) {
       continue;
     } 
 
-    if(slUnauthorized){
+    if(slFatalHandshake != SL_HS_OK){
       // Saving new settings in the configuration portal restarts the miner.
-      Serial.println("[SL] not authorized by the Stratum Local server: not retrying. "
-                     "Fix the server's access rules or the worker name, then restart the miner.");
+      if (slFatalHandshake == SL_HS_UNAUTHORIZED)
+        Serial.println("[SL] not authorized by the Stratum Local server: not retrying. "
+                       "Fix the server's access rules or the worker name, then restart the miner.");
+      else
+        Serial.println("[SL] payout address does not match the server's network: not retrying. "
+                       "Fix the BTC address or pool URL, then restart the miner.");
       vTaskDelay(60000 / portTICK_PERIOD_MS);
       continue;
     }
@@ -328,8 +332,8 @@ void runStratumWorker(void *name) {
       if(hs != SL_HS_OK) {
         client.stop();
         MiningJobStop(job_pool, s_submition_map);
-        if (hs == SL_HS_UNAUTHORIZED)
-          slUnauthorized = true;
+        if (hs == SL_HS_UNAUTHORIZED || hs == SL_HS_WRONG_NETWORK)
+          slFatalHandshake = hs;
         else
           slBackOff();
         continue;
@@ -507,6 +511,15 @@ void runStratumWorker(void *name) {
         slRetryDelay_s = SL_RETRY_MIN_S;  // healthy session
         sl_fill_miner_data(&mMiner);
         startNewJob();
+      }
+      else if ((events & SL_EVENT_TARGET) && !(events & SL_EVENT_STOP) && job_pool != 0xFFFFFFFF)
+      {
+        // Apply updated share target to already-queued work chunks immediately.
+        std::lock_guard<std::mutex> lock(s_job_mutex);
+        for (auto& j : s_job_request_list_sw) j->difficulty = currentPoolDifficulty;
+        #ifdef HARDWARE_SHA265
+        for (auto& j : s_job_request_list_hw) j->difficulty = currentPoolDifficulty;
+        #endif
       }
     }
 

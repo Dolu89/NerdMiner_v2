@@ -84,6 +84,7 @@ void enable_keepalive(WiFiClient& client) {
 // Without a valid address there is nothing to compare.
 bool network_matches(uint32_t magic, slc::AddrNet addr_net) {
     if (addr_net == slc::ADDR_INVALID) return true;
+    if (addr_net == slc::ADDR_REGTEST) return magic == slc::MAGIC_REGTEST;
     return (magic == slc::MAGIC_MAINNET) == (addr_net == slc::ADDR_MAINNET);
 }
 
@@ -340,7 +341,11 @@ int sl_poll(WiFiClient& client, double* pool_difficulty, void (*on_share)(const 
     int events = process_frames(pool_difficulty, on_share);
     while (!(events & SL_EVENT_ERROR) && client.available() > 0) {
         if (read_into_reader(client) <= 0) break;
-        events |= process_frames(pool_difficulty, on_share);
+        int next = process_frames(pool_difficulty, on_share);
+        // Keep last-job-wins semantics across separate TCP reads.
+        if (next & (SL_EVENT_NEW_JOB | SL_EVENT_STOP))
+            events &= ~(SL_EVENT_NEW_JOB | SL_EVENT_STOP);
+        events |= next;
     }
     return events;
 }
@@ -369,7 +374,14 @@ bool sl_submit(WiFiClient& client, uint32_t nonce, const uint8_t hash[32], doubl
     uint8_t id = s_next_share_id;
     while (s_pending[id].in_flight) ++id;
     size_t n = slc::work_encode_share(s_work, 0, nonce, id, s_target_id, s_tx, sizeof(s_tx));
-    if (n == 0 || client.write(s_tx, n) != n) return false;
+    if (n == 0) return false;
+    if (client.write(s_tx, n) != n) {
+        // A failed or partial write leaves the binary frame stream desynced;
+        // close the socket so the main loop reconnects cleanly.
+        Serial.println("[SL] failed to write SubmitShare: closing the connection");
+        client.stop();
+        return false;
+    }
     s_next_share_id = uint8_t(id + 1);
     s_pending[id].difficulty = difficulty;
     s_pending[id].is32bit = hash[29] == 0 && hash[28] == 0;
