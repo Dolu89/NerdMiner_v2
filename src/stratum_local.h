@@ -3,7 +3,7 @@
 // Selected when the pool URL is written as stratum-local://host (port in the
 // usual port field, 3332 by default for sl-server). Plain host names keep
 // using Stratum V1. Protocol: https://github.com/mutatrum/stratum-local,
-// spec v0.2.0 (not wire-compatible with v0.1.0 servers).
+// spec v0.3.0 (same wire format as v0.2.0, not compatible with v0.1.0 servers).
 //
 // The BTC address field keeps its usual "address.worker" meaning: the address
 // becomes the payout output this miner adds to the coinbase it hashes, the

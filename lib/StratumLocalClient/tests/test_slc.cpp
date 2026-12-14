@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Unit tests for libslclient against the normative wire test vectors of
-// Stratum Local v0.2.0 (stratum-local/spec/bip-stratum-local/test-vectors.md),
+// Stratum Local v0.3.0, identical to v0.2.0's (stratum-local/spec/bip-stratum-local/test-vectors.md),
 // plus address vectors from BIP 173/350 and a decoder fuzz pass.
 //
 // Host build from the library folder (not part of the firmware: PlatformIO

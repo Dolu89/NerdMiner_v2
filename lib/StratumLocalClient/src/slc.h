@@ -2,7 +2,8 @@
 //
 // slc — portable Stratum Local *client* library.
 //
-// Implements the miner side of the Stratum Local protocol, spec v0.2.0
+// Implements the miner side of the Stratum Local protocol, spec v0.3.0, whose
+// wire format is unchanged since v0.2.0
 // (https://github.com/mutatrum/stratum-local, spec/bip-stratum-local.md):
 //   * hand-rolled, bounds-checked Cap'n Proto reader/writer for the six
 //     StratumMessage variants (single segment, unpacked, no outer length
@@ -32,7 +33,7 @@
 #define SLC_MAX_MERKLE 16
 #endif
 
-#define SLC_VERSION "0.2.0"  // tracks the spec version implemented
+#define SLC_VERSION "0.3.0"  // tracks the spec version implemented
 
 namespace slc {
 

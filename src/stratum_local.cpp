@@ -1,5 +1,9 @@
 // Stratum Local client glue for NerdMiner (see stratum_local.h).
-// Section numbers below refer to the Stratum Local specification v0.2.0.
+// Section numbers below refer to the Stratum Local specification v0.3.0.
+// As its Security Considerations 4 requires, the client acts only on wire
+// state (job budgets, SetTarget, RegisterStatus, ShareStatus) and assumes no
+// unadvertised server policy: each share is checked against, and stamped
+// with, the target in force when it is submitted.
 
 #include "stratum_local.h"
 
